@@ -1,3 +1,4 @@
 # Build output
 *.app/
 .DS_Store
+build/

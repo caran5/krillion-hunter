@@ -24,19 +24,24 @@ struct Candidate: Identifiable, Hashable, Codable {
     var id = UUID()
     let answer: String
     let wiki: String?
-    let familiarity: Int        // 1 (nobody knows it) ... 100 (everyone knows it)
+    let familiarity: Int        // 1 (no player would type it here) ... 100 (everyone types it)
     let fun: Int                // 1...10, how satisfying it is to land on
+    var surprise: Int?          // 1...10, how surprising it is that it counts (nil in old cached lists)
     let tooClever: Bool         // the stock "obscure" pick
     let confidence: Int         // 1...10, sure it's valid and in a standard list
     var pageviews: Int?         // last 30 days, English Wikipedia
     var score: Double           // ranking score, higher = pick first
+    var tier: Int?              // which parallel request (shard) produced it; see ClaudeCode.Band
+    var round: Int?             // 0 = first list, 1+ = added by "More"
 
     init(_ o: [String: Any]) {
+        tier = o["tier"] as? Int
         func int(_ k: String, _ d: Int) -> Int { (o[k] as? Int) ?? (o[k] as? Double).map { Int($0) } ?? d }
         answer = (o["a"] as? String) ?? ""
         wiki = (o["w"] as? String).flatMap { $0.isEmpty || $0 == "null" ? nil : $0 }
         familiarity = max(1, min(100, int("f", 50)))
         fun = max(1, min(10, int("fun", 5)))
+        surprise = (o["s"] as? Int).map { max(1, min(10, $0)) }
         tooClever = (o["tc"] as? Bool) ?? false
         confidence = max(1, min(10, int("c", 8)))
         score = Double(100 - familiarity)
@@ -111,6 +116,175 @@ enum Text2 {
     static func oneLine(_ s: String) -> String { s.split(whereSeparator: \.isNewline).joined(separator: " ") }
 }
 
+// MARK: - Past Krillions (calibration examples for the model)
+
+/// Real Krillions from Dives #135–#145 (Nov 27 – Dec 7, 2026), with answers most players gave
+/// (which scored low). They show where the gem actually sits: for open categories, a real deep cut with
+/// a quirky story; for small closed sets, the member people rarely write about.
+enum KrillionHistory {
+    static let raw = """
+    Name a fruit that's fuzzy, hairy, or spiky on the outside => Annatto | Kiwi, Peach
+    Name a live-action movie released in the 2010s => The Other Side of the Wind | Inception, Interstellar
+    Name a way to travel in or on water => Pumpkin boat | Canoe, Kayak
+    Name a sport where you're allowed to kick your opponent => Bartitsu | Karate, Taekwondo
+    Name a job that involves drawing => Mambabatok | Animator, Illustrator
+    Name a song on a movie soundtrack from Disney, Pixar, DreamWorks or Illumination => Whistle Stop | Let It Go, Hakuna Matata
+    Name a term for a division of land (like a country) => Condominium | County, State
+    Name a green fruit or vegetable => Luffa | Kiwi, Okra
+    Name a city in South America, Central America, Mexico, or the Caribbean => Fordlândia | Mexico City, Rio de Janeiro
+    Name a musician who has passed away and still has 1 million monthly Spotify listeners => Samuel E. Wright | Michael Jackson, XXXTENTACION
+    Name a player who won a league title in the NBA, Premier League, La Liga, AFL, or IPL => Gene Conley | LeBron James, Michael Jordan
+    Name a first-person shooter game => Marine Doom | Call of Duty, Pixel Gun 3D
+    Name a protagonist from a book that sold at least 500,000 copies => Tom Swift | Harry Potter, Katniss Everdeen
+    Name a term from astrology => Tuskless elephant | Ascendant, Retrograde
+    Name a living reptile => Mary River turtle | Komodo dragon, Iguana
+    Name a series with at least three movies => Up series | The Hunger Games, Harry Potter
+    Name something from the human body that a living person can donate => Urine | Bone marrow, Liver
+    Name a clothing retailer with stores in more than one country => Révillon Frères | Uniqlo, Zara
+    Name a body of water that touches at least two countries => Bidasoa River | Red Sea, Black Sea
+    Name a device a smartphone can do the job of => Act of Parliament clock | Calculator, Flashlight
+    Name a person who has appeared on a banknote or coin => Spencer M. Clark | Abraham Lincoln, Elizabeth II
+    Name a country ending in -ia => Saint Lucia | Tanzania, Micronesia
+    Name a bone or joint in the human body => Patella cubiti | Femur, Tibia
+    Name something used to do laundry => Endod | Laundry detergent, Washboard
+    Name a pet supply => Pet translator | Pet food, Flea and tick treatment
+    Name a surgery or procedure people get for cosmetic reasons => Tagliacozzi method | Rhinoplasty, Brazilian butt lift
+    Name a part of a musical instrument => Lipstick pickup | Reed, String
+    Name something a weather forecast predicts => Thunderstorm asthma | Humidity, Hail
+    Name a move or pose in gymnastics, ballet, or yoga => Gargouillade | Downward dog, Pirouette
+    Name a way to say thank you in any language => Kirimvose | Danke, Gracias
+    Name a movie where the main character is a teenager => Gran Turismo | Spider-Man, The Perks of Being a Wallflower
+    Name a city with more people than its country's capital => Hempstead | New York, Sydney
+    Name a way to preserve food => Frog in milk | Salting, Drying
+    Name a title for the head of a city, region, or country => Fishing admiral | Mayor, Prime minister
+    Name a holiday that falls on a different date depending on the year => Programmers' Day | Easter, Thanksgiving
+    Name a shoe brand => Karhu | ASICS, Skechers
+    Name a country that shares a land border with exactly one or two other countries => Equatorial Guinea | Canada, Lesotho
+    Name a website or app where you can list something for sale => BeatStars | Depop, Facebook Marketplace
+    Name a military term for a group of soldiers => Forlorn hope | Platoon, Battalion
+    Name a sports team whose logo contains blue => SC Paderborn | Chelsea, Toronto Blue Jays
+    Name a superhero with no superpowers => Superbarrio Gómez | Batman, Daredevil
+    Name an animal without legs (no fish or snakes) => Ocean quahog | Worm, Slug
+    Name a supermarket chain => Clarence Saunders Sole Owner of My Name Stores | Aldi, Lidl
+    Name a TV show that first aired between 2000 and 2009 => David Lynch's Weather Report | The Office, Breaking Bad
+    Name a living animal native to a desert => Flic-flac spider | Scorpion, Fennec
+    Name a piece of information printed on a receipt => Cakeage | Date, Cashier
+    Name an artist featured on a song by Drake, Taylor Swift, Justin Bieber, or Bad Bunny => Paula Fernandes | Nicki Minaj, Ed Sheeran
+    Name a city that isn't on an island and has a beach => Neum | Miami, Chicago
+    Name a device with a one-word name ending in -meter or -scope => Cyanometer | Stethoscope, Telescope
+    Name a country with the letter L in its name => Tuvalu | Lithuania, Latvia
+    Name a bank where you can open a personal account => Hachijuni Nagano Bank | Chase, Wells Fargo
+    Name a cookie, biscuit, or cracker brand => Crown Pilot | Oreo, Ritz
+    Name a one-word sport that ends in -ball => Bladderball | Handball, Pickleball
+    Name an actor from Friends, The Office, Stranger Things, Breaking Bad, or Game of Thrones => Wally Amos | Jennifer Aniston, Millie Bobby Brown
+    Name someone who campaigned to lead a country that exists today => Benjamin Spock | Donald Trump, Kanye West
+    Name a dinosaur or another animal from the age of the dinosaurs => Zuul | Tyrannosaurus rex, Stegosaurus
+    Name a type of coffee or tea => Black Ivory coffee | Chai, Earl Grey
+    Name a city or town that starts with the letter M => Much Wenlock | Manchester, Mumbai
+    Name a villain from a Disney, Pixar, DreamWorks or Illumination movie => Queen Victoria | Cruella de Vil, Jafar
+    Name a musical instrument you have to blow into to play => Bazooka | Flute, Harmonica
+    Name a board or tabletop game that doesn't use dice => Mindflex | Uno, Sorry!
+    Name an official currency of a country in Europe or Asia => Bosnian convertible mark | Japanese yen, Indian rupee
+    Name an ice cream or frozen yogurt brand => Frusen Glädjé | Ben & Jerry's, Häagen-Dazs
+    Name a type of bread or flatbread => Salt-rising bread | Naan, Sourdough
+    Name a country whose name is two words long => Solomon Islands | New Zealand, Dominican Republic
+    Name a fictional prince or princess => Captain Nemo | Prince Charming, Princess Fiona
+    Name a type of glue or tape => Birch tar | Gorilla Glue, White glue
+    Name a type of whale, penguin, or seal => Odobenocetops | Sperm whale, Orca
+    Name an empire or ruling dynasty from history => House of Reuss | Roman Empire, Ming dynasty
+    Name a video game published by Nintendo => Uniracers | Super Mario Bros., The Legend of Zelda
+    Name something that comes in pairs => Ruth-Aaron pairs | Socks, Twins
+    Name a TV show that has a movie based on it => The Quatermass Experiment | The Simpsons, Breaking Bad
+    Name a city in China or Russia => Dubna | Moscow, Beijing
+    Name a procedure you can get at the dentist => Waterloo teeth | Root canal, Filling
+    Name a brand of headphones or earbuds => Baldwin | Beats, Sony
+    Name an area of law a lawyer can specialize in => Heart balm torts | Family law, Criminal law
+    Name an app with at least 100,000 ratings on the App Store => Wooden Fish | Grindr, Block Blast!
+    """
+
+    struct Example { let prompt: String; let krillion: String; let common: String; let key: Set<String> }
+
+    static func parse(_ text: String) -> [Example] {
+        text.split(separator: "\n").compactMap { line in
+            let parts = line.components(separatedBy: " => ")
+            guard parts.count == 2 else { return nil }
+            let rhs = parts[1].components(separatedBy: " | ")
+            let p = parts[0].trimmingCharacters(in: .whitespaces)
+            let k = rhs[0].trimmingCharacters(in: .whitespaces)
+            guard !p.isEmpty, !k.isEmpty else { return nil }
+            return Example(prompt: p, krillion: k, common: rhs.count > 1 ? rhs[1] : "", key: Text2.contentKey(p))
+        }
+    }
+
+    /// Krillions you record from the menu ("Record a Krillion…"), same line format as `raw`.
+    static let userURL: URL = {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("KrillionHunter", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("history.txt")
+    }()
+    static let builtIn = parse(raw)
+    static var recorded: [Example] = parse((try? String(contentsOf: userURL, encoding: .utf8)) ?? "")
+    static var all: [Example] {
+        var seen = Set<String>()
+        return (recorded.reversed() + builtIn).filter { seen.insert($0.prompt.lowercased()).inserted }
+    }
+
+    static func record(prompt: String, krillion: String, common: String) {
+        func clean(_ s: String) -> String {
+            Text2.oneLine(s).replacingOccurrences(of: "=>", with: "→").replacingOccurrences(of: "|", with: "/")
+                .trimmingCharacters(in: .whitespaces)
+        }
+        let line = "\(clean(prompt)) => \(clean(krillion))" + (clean(common).isEmpty ? "" : " | \(clean(common))") + "\n"
+        if let h = try? FileHandle(forWritingTo: userURL) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
+        else { try? Data(line.utf8).write(to: userURL) }
+        recorded = parse((try? String(contentsOf: userURL, encoding: .utf8)) ?? "")
+    }
+
+    /// A spread of open and closed categories, always shown.
+    static let core = ["Patella cubiti", "Mambabatok", "Act of Parliament clock", "Bartitsu", "Frog in milk",
+                       "Tuvalu", "Saint Lucia", "Solomon Islands", "Bosnian convertible mark", "Karhu", "Dubna", "Bazooka",
+                       "Queen Victoria", "Urine", "Benjamin Spock", "Captain Nemo"]
+
+    /// The past prompts most like this one, plus the core spread. `holdOut` hides one prompt's own
+    /// Krillion (the backtest uses it so a past prompt can't see its own answer).
+    static func examples(for text: String, similar: Int = 8, holdOut: String? = nil) -> String {
+        let k = Text2.contentKey(text)
+        let pool = all.filter { $0.prompt != holdOut }
+        let near = pool.map { ($0, Text2.jaccard($0.key, k)) }.filter { $0.1 > 0 }
+            .sorted { $0.1 > $1.1 }.prefix(similar).map(\.0)
+        var seen = Set<String>(), picked: [Example] = []
+        for e in near + pool.filter({ core.contains($0.krillion) }) where seen.insert(e.krillion).inserted { picked.append(e) }
+        return "Past Krillions (prompt → Krillion; answers most players gave, which scored low):\n"
+            + picked.map { "- \($0.prompt) → \($0.krillion)" + ($0.common.isEmpty ? "" : " (not: \($0.common))") }
+                .joined(separator: "\n")
+    }
+}
+
+/// Loose "is this the same answer?" check: ignores case, accents, punctuation, plurals and "the",
+/// and accepts a shorter name that covers at least half of a longer one (Zuul ~ Zuul crurivastator).
+enum KrillionMatch {
+    static func norm(_ s: String) -> [String] {
+        let skip: Set<String> = ["the", "a", "an", "and"]
+        return Text2.tokens(s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil))
+            .filter { !skip.contains($0) }
+            .map { w in
+                if w == "st" { return "saint" }
+                return w.count > 3 && w.hasSuffix("s") && !w.hasSuffix("ss") ? String(w.dropLast()) : w
+            }
+    }
+    static func same(_ a: String, _ b: String) -> Bool {
+        let x = norm(a), y = norm(b)
+        guard !x.isEmpty, !y.isEmpty else { return false }
+        if x == y || x.joined() == y.joined() { return true }
+        let (s, l) = x.count <= y.count ? (x, y) : (y, x)
+        return Set(s).isSubset(of: Set(l)) && s.count * 2 >= l.count && s.joined().count >= 4
+    }
+    static func hit(_ c: Candidate, _ krillion: String) -> Bool {
+        same(c.answer, krillion) || (c.wiki.map { same($0, krillion) } ?? false)
+    }
+}
+
 // MARK: - Answer cache (repeat prompts are instant)
 
 @MainActor
@@ -178,10 +352,13 @@ enum ClaudeCode {
     }
 
     static let systemPrompt = """
-    You are an expert assistant for Krillion, a category-naming game. Every answer you give must \
-    genuinely satisfy the prompt and be the kind of entry found in standard reference lists \
-    (dictionaries, encyclopedias, Wikipedia lists). Output only JSON objects, one per line, nothing else.
+    You help with Krillion, a category-naming game. Every answer must genuinely satisfy the prompt and be \
+    the kind of entry found in standard reference lists (dictionaries, encyclopedias, Wikipedia lists). \
+    Output only the requested lines: no numbering, no commentary, no code fences.
     """
+
+    /// One of several requests run in parallel; each writes a short, separate slice of the answer list.
+    struct Shard { let input: String; let model: String; let backup: String?; let tier: Int }
 
     private static func source(_ screenText: String?, _ typed: String?) -> String {
         if let t = screenText {
@@ -191,45 +368,114 @@ enum ClaudeCode {
             <<<
             \(t)
             >>>
-            If there is no game prompt in that text, output only {"prompt": null}.
+            If there is no game prompt in that text, output only the line: P|null
             """
         }
         return "Game prompt: \"\(typed ?? "")\""
     }
 
-    static func dailyRequest(screenText: String?, typed: String?, count: Int) -> String {
-        """
+    /// Which request (band) an answer came from. Stored as `Candidate.tier`.
+    enum Band: Int { case gem = 0, twist, deep, known, obvious }
+
+    /// Daily dive: five parallel requests, one per band. Output is short pipe-separated lines
+    /// (about half the tokens of JSON), so each request finishes in a few seconds.
+    /// `exclude` lists answers already shown (for "More"); `holdOut` hides one past prompt from the
+    /// examples (for the backtest).
+    static func dailyShards(screenText: String?, typed: String?, model: String,
+                            exclude: [String] = [], holdOut: String? = nil) -> [Shard] {
+        let bands: [(Band, String)] = [
+            (.gem, "List up to 10 answers that could be the Krillion: real, listable entries with familiarity 1-5 that only a handful of players would type, ideally with a fun or surprising story, like the past Krillions above. In a small closed set (under 40 valid answers), list the rarest third of the set instead."),
+            (.twist, "List up to 10 \"wait, that counts?\" answers: real things, often well known in another context, that genuinely satisfy the prompt through a surprising fact, so almost no player thinks to type them here (like Queen Victoria for a Disney villain, Bazooka for an instrument you blow into, Urine for something a living person can donate, Benjamin Spock for someone who campaigned to lead a country, Gran Turismo for a movie with a teenage main character). Their familiarity is low because it is about this prompt, not about the thing itself. In a small closed set, list the members with the most surprising reason to count instead."),
+            (.deep, "List up to 10 deep cuts with familiarity 5-15 that aren't the stock 'obscure' answer. In a small closed set, list the next-rarest third instead."),
+            (.known, "List up to 10 answers with familiarity 15-45: known but not obvious. In a small closed set, list the rest except the most obvious few."),
+            (.obvious, "List the 8 most obvious answers, with honest familiarity."),
+        ]
+        let head = """
         \(source(screenText, typed))
 
-        Goal: predict this prompt's "Krillion", the game's single hidden-gem answer. The game's creator says:
-        - It is NOT chosen on rarity alone. Rarity is judged by how often the word or name turns up in what people read and write.
-        - It is picked for "fun factor: the answer that's most satisfying to land on".
-        - "The gem should be something at least a few of you actually get." So no ultra-deep cuts nobody would type.
-        - It avoids "too clever" picks: "the go-to 'obscure' pick that isn't actually that obscure".
-        - Answer sets are aggregated from datasets, so the Krillion is a standard, listable entry.
-        Think: the answer a handful of players would type and then be delighted to discover was the gem.
+        Goal: predict this prompt's "Krillion", the single hidden-gem answer worth the most points. How it is chosen:
+        - Rarity is how seldom players give that answer for this prompt. Answer sets are aggregated from datasets, so it is a standard, listable entry.
+        - Not rarity alone: it is picked for fun, "the answer that's most satisfying to land on", and at least a few players do get it.
+        - Not "too clever": not the go-to "obscure" pick trivia fans always reach for.
 
-        Line 1: {"prompt": "<the game prompt, cleaned up>"}
-        Then up to \(count) valid answers, MOST LIKELY KRILLION FIRST, one per line:
-        {"a": "<answer as a player would type it>", "w": "<exact English Wikipedia title or null>", "f": <familiarity 1-100: share of ordinary English speakers who could name it unprompted>, "fun": <1-10 how satisfying or delightful it is to land on>, "tc": <true if it's the stock 'obscure' answer trivia fans always reach for>, "c": <1-10 confidence it's valid and in a standard list>}
-        Also include a few well-known answers with honest familiarity so rarity can be compared.
+        \(KrillionHistory.examples(for: screenText ?? typed ?? "", holdOut: holdOut))
+        Patterns: in open categories the Krillion is often a real deep cut with a quirky story (Patella cubiti, Mambabatok, Act of Parliament clock), \
+        or a well-known thing that surprisingly fits (Queen Victoria, Bazooka, Urine, Captain Nemo). \
+        In small closed sets (countries, currencies) it is the valid member people forget or rarely write about (Tuvalu, Saint Lucia, Solomon Islands).
         """
+        let format = """
+        First line: P|<the game prompt, cleaned up>|<rough count of valid answers in the full set>
+        Then one answer per line, nothing else:
+        <answer as a player would type it>|<exact English Wikipedia title, = if same as the answer, - if none>|<familiarity 1-100: share of players who would think to type this for this prompt>|<fun 1-10: how satisfying to land on>|<surprise 1-10: how surprising it is that this counts>|<confidence 1-10 it's valid and in a standard list>
+        Add |tc at the end of a line if it's the stock "obscure" answer trivia fans always reach for.
+        """
+        var avoid = ""
+        if !exclude.isEmpty {
+            avoid = "\nAlready found, so don't repeat these or variants of them; find different ones, further afield: "
+                + exclude.prefix(150).joined(separator: "; ") + "\n"
+        }
+        // The two bands most likely to hold the Krillion get the chosen model; the rest stay fast.
+        let mid = model == "opus" ? "sonnet" : model
+        return bands.map { band, ask in
+            let m: String, backup: String?
+            switch band {
+            case .gem, .twist: m = model; backup = nil
+            case .deep, .known: m = mid; backup = nil
+            case .obvious: m = "haiku"; backup = "sonnet"
+            }
+            return Shard(input: "\(head)\n\nYour part (other requests cover the other bands, so skip answers outside yours): \(ask)\n\(avoid)\(format)",
+                         model: m, backup: backup, tier: band.rawValue)
+        }
     }
 
-    static func partyRequest(screenText: String, count: Int) -> String {
-        """
+    /// Puffer Party: three parallel requests. The first is tiny, so the first safe answers show in about a second.
+    static func partyShards(screenText: String, model: String) -> [Shard] {
+        let parts = [
+            "List the 12 most common answers, most common first.",
+            "List 30 more answers that are certain to be accepted but are not among the dozen most common.",
+            "List 25 rare answers that are still certain to be in a standard list, rarest first.",
+        ]
+        let head = """
         \(source(screenText, nil))
 
         This is Puffer Party, a fast multiplayer round: the player must type a valid answer within seconds. \
         The screen may state a rule for what passes (e.g. "any answer passes the puffer"); follow it.
-
-        Line 1: {"prompt": "<the game prompt, cleaned up>", "goal": "any" | "rare" | "common"}
-        (goal comes from the stated rule; use "any" if there is none)
-        Then up to \(count) valid answers, SAFEST FIRST: ones certain to be in a standard list and accepted. \
-        If goal is "rare", put the rarest safe answers first; if "common", the most common first. One per line:
-        {"a": "<short, easy to type>", "f": <familiarity 1-100>, "c": <1-10 confidence it's accepted>}
+        First line: P|<the game prompt, cleaned up>|<goal from the stated rule: any, rare or common; any if none>
+        Then one answer per line, nothing else: <answer, short and easy to type>|<confidence 1-10 it's accepted>
         No duplicates, no spelling variants of the same answer.
         """
+        let backup = model == "haiku" ? "sonnet" : "haiku"
+        return parts.enumerated().map { i, part in
+            Shard(input: "\(head)\nYour part (other requests cover the rest): \(part)", model: model, backup: backup, tier: i)
+        }
+    }
+
+    /// Turns one output line into a prompt line or an answer.
+    /// Daily: a|wiki|f|fun|s|c[|tc] (older lists: a|wiki|f|fun|c[|tc]). Party: a|c.
+    static func parseLine(_ raw: String) -> (prompt: String?, extra: String?, isPrompt: Bool, item: [String: Any]?) {
+        let line = raw.trimmingCharacters(in: .whitespaces)
+        let f = line.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard f.count >= 2 else { return (nil, nil, false, nil) }
+        if f[0] == "P" {
+            let p = f[1].isEmpty || f[1].lowercased() == "null" ? nil : f[1]
+            return (p, f.count > 2 ? f[2] : nil, true, nil)
+        }
+        let a = f[0]
+        guard !a.isEmpty, a.count <= 80 else { return (nil, nil, false, nil) }
+        var o: [String: Any] = ["a": a]
+        if f.count >= 5 {
+            let withSurprise = f.count >= 6 && Int(f[5]) != nil
+            o["w"] = f[1] == "=" ? a : (f[1] == "-" ? nil : f[1])
+            if let v = Int(f[2]) { o["f"] = v }
+            if let v = Int(f[3]) { o["fun"] = v }
+            if withSurprise, let v = Int(f[4]) { o["s"] = v }
+            if let v = Int(f[withSurprise ? 5 : 4]) { o["c"] = v }
+            let rest = withSurprise ? 6 : 5
+            o["tc"] = f.count > rest && f[rest].lowercased().contains("tc")
+        } else if let v = Int(f[1]) {
+            o["c"] = v
+        }
+        return (nil, nil, false, o)
     }
 
     /// Starts Claude Code and reports objects as they stream in. Callbacks run on the main queue.
@@ -270,12 +516,12 @@ enum ClaudeCode {
             DispatchQueue.global().asyncAfter(wallDeadline: .now() + 120, execute: timer)   // wall clock: keeps counting across sleep
 
             var lineBuf = Data(), textBuf = "", resultError: String?, sawText = false
-            func handle(_ obj: [String: Any]) {
-                if obj.keys.contains("prompt") {
-                    let pr = obj["prompt"] as? String, goal = obj["goal"] as? String
-                    DispatchQueue.main.async { onPrompt(pr, goal) }
-                } else if let a = obj["a"] as? String, !a.isEmpty {
-                    DispatchQueue.main.async { onItem(obj) }
+            func handle(_ line: String) {
+                let r = parseLine(line)
+                if r.isPrompt {
+                    DispatchQueue.main.async { onPrompt(r.prompt, r.extra) }
+                } else if let o = r.item {
+                    DispatchQueue.main.async { onItem(o) }
                 }
             }
             let fh = out.fileHandleForReading
@@ -294,8 +540,9 @@ enum ClaudeCode {
                            let t = delta["text"] as? String {
                             if !sawText { sawText = true; DispatchQueue.main.async { onFirstText() } }
                             textBuf += t
-                            for s in extractObjects(&textBuf) {
-                                if let o = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any] { handle(o) }
+                            while let nl = textBuf.firstIndex(of: "\n") {
+                                handle(String(textBuf[..<nl]))
+                                textBuf.removeSubrange(...nl)
                             }
                         }
                     case "result":
@@ -304,6 +551,7 @@ enum ClaudeCode {
                     }
                 }
             }
+            if !textBuf.isEmpty { handle(textBuf) }   // last line may have no newline
             p.waitUntilExit(); timer.cancel(); errGroup.wait()
 
             if timedOut { finish(HuntError.timedOut); return }
@@ -357,30 +605,40 @@ enum ClaudeCode {
         return h
     }
 
-    /// Pulls every complete top-level {...} out of the buffer, leaving any partial object behind.
-    static func extractObjects(_ buf: inout String) -> [String] {
-        var out: [String] = []
-        var depth = 0, inStr = false, esc = false
-        var start: String.Index?
-        var i = buf.startIndex
-        while i < buf.endIndex {
-            let c = buf[i]
-            if inStr {
-                if esc { esc = false } else if c == "\\" { esc = true } else if c == "\"" { inStr = false }
-            } else if c == "\"" {
-                if depth > 0 { inStr = true }
-            } else if c == "{" {
-                if depth == 0 { start = i }
-                depth += 1
-            } else if c == "}", depth > 0 {
-                depth -= 1
-                if depth == 0, let s = start { out.append(String(buf[s...i])); start = nil }
-            }
-            i = buf.index(after: i)
+    /// Runs every shard at once (each hedged as in `hedgedStream`) and merges what they stream.
+    /// Wall time is the slowest shard's, not the sum. Items carry their shard's tier.
+    static func fanOut(_ shards: [Shard],
+                       onPrompt: @escaping (_ prompt: String?, _ extra: String?) -> Void,
+                       onItem: @escaping ([String: Any]) -> Void,
+                       onFirstText: @escaping () -> Void,
+                       onDone: @escaping (Error?) -> Void) -> RunGroup {
+        let g = RunGroup()
+        var promptSeen = false, textSeen = false, remaining = shards.count, anyOK = false
+        var firstError: Error?
+        for s in shards {
+            g.members.append(hedgedStream(s.input, model: s.model, backupModel: s.backup,
+                onPrompt: { p, x in
+                    guard !promptSeen else { return }
+                    promptSeen = true
+                    onPrompt(p, x)
+                },
+                onItem: { o in var o = o; o["tier"] = s.tier; onItem(o) },
+                onFirstText: { if !textSeen { textSeen = true; onFirstText() } },
+                onDone: { e in
+                    if let e { firstError = firstError ?? e } else { anyOK = true }
+                    remaining -= 1
+                    if remaining == 0 { onDone(anyOK ? nil : firstError) }
+                }))
         }
-        buf = (depth > 0 && start != nil) ? String(buf[start!...]) : ""
-        return out
+        return g
     }
+}
+
+/// The parallel requests behind one answer list.
+final class RunGroup {
+    var members: [HedgedRun] = []
+    var hedged: Bool { members.contains { $0.hedged } }
+    func cancel() { members.forEach { $0.cancel() } }
 }
 
 // MARK: - Wikipedia page views
@@ -397,35 +655,40 @@ enum Wikipedia {
         }
     }
 
+    /// Page views come back for only some titles per call; follow `continue` until every title has them.
     private static func fetch(_ chunk: [String]) async -> [String: Int] {
-        var comps = URLComponents(string: "https://en.wikipedia.org/w/api.php")!
-        comps.queryItems = [
-            .init(name: "action", value: "query"), .init(name: "prop", value: "pageviews"),
-            .init(name: "pvipdays", value: "30"), .init(name: "redirects", value: "1"),
-            .init(name: "format", value: "json"), .init(name: "formatversion", value: "2"),
-            .init(name: "titles", value: chunk.joined(separator: "|")),
-        ]
-        var req = URLRequest(url: comps.url!)
-        req.setValue("KrillionHunter/1.0 (personal desktop app)", forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 6
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let query = root["query"] as? [String: Any] else { return [:] }
-
         var finalOf: [String: String] = [:]
         for c in chunk { finalOf[c] = c }
-        for key in ["normalized", "redirects"] {
-            for m in (query[key] as? [[String: Any]]) ?? [] {
-                if let from = m["from"] as? String, let to = m["to"] as? String {
-                    for (orig, cur) in finalOf where cur == from { finalOf[orig] = to }
+        var views: [String: Int] = [:]
+        var cont: [String: String] = [:]
+        for _ in 0..<8 {
+            var comps = URLComponents(string: "https://en.wikipedia.org/w/api.php")!
+            comps.queryItems = [
+                .init(name: "action", value: "query"), .init(name: "prop", value: "pageviews"),
+                .init(name: "pvipdays", value: "30"), .init(name: "redirects", value: "1"),
+                .init(name: "format", value: "json"), .init(name: "formatversion", value: "2"),
+                .init(name: "titles", value: chunk.joined(separator: "|")),
+            ] + cont.map { URLQueryItem(name: $0.key, value: $0.value) }
+            var req = URLRequest(url: comps.url!)
+            req.setValue("KrillionHunter/1.0 (personal desktop app)", forHTTPHeaderField: "User-Agent")
+            req.timeoutInterval = 6
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let query = root["query"] as? [String: Any] else { break }
+            for key in ["normalized", "redirects"] {
+                for m in (query[key] as? [[String: Any]]) ?? [] {
+                    if let from = m["from"] as? String, let to = m["to"] as? String {
+                        for (orig, cur) in finalOf where cur == from { finalOf[orig] = to }
+                    }
                 }
             }
-        }
-        var views: [String: Int] = [:]
-        for page in (query["pages"] as? [[String: Any]]) ?? [] {
-            guard let title = page["title"] as? String, page["missing"] == nil,
-                  let pv = page["pageviews"] as? [String: Any] else { continue }
-            views[title] = pv.values.compactMap { $0 as? Int }.reduce(0, +)
+            for page in (query["pages"] as? [[String: Any]]) ?? [] {
+                guard let title = page["title"] as? String, page["missing"] == nil,
+                      let pv = page["pageviews"] as? [String: Any] else { continue }
+                views[title] = pv.values.compactMap { $0 as? Int }.reduce(0, +)
+            }
+            guard let next = root["continue"] as? [String: String] else { break }
+            cont = next
         }
         var result: [String: Int] = [:]
         for (orig, final) in finalOf { if let v = views[final] { result[orig] = v } }
@@ -436,33 +699,53 @@ enum Wikipedia {
 // MARK: - Krillion scoring
 
 enum Ranker {
-    /// Rewards the "rare but gettable" sweet spot rather than raw rarity.
-    static func band(_ f: Double) -> Double {
-        switch f {
-        case ..<2: return 0.35                          // so deep almost nobody types it
-        case ..<8: return 0.5 + 0.5 * (f - 2) / 6
-        case ...25: return 1.0                          // the sweet spot
-        case ...50: return 1.0 - 0.7 * (f - 25) / 25
-        default: return 0.15                            // everyone says it
+    /// The knobs of the score. Defaults come from `tools/backtest score --tune` on the past Krillions.
+    struct Weights: Codable, CustomStringConvertible {
+        var peak = 20.0         // familiarity (0-100) where the Krillion usually sits
+        var width = 20.0        // how fast the score falls off above the peak
+        var lowStretch = 3.0    // how much slower it falls off below the peak (rarer than the peak)
+        var viewWeight = 0.4    // share of familiarity taken from Wikipedia views instead of Claude's guess
+        var fun = 0.06
+        var surprise = 0.0      // the backtest found no gain from Claude's surprise score; kept as a knob
+        var twistBoost = 1.0    // extra weight for answers from the "wait, that counts?" band
+        var tooClever = 0.55
+        var noWiki = 1.0        // multiplier when there's no Wikipedia page (many past Krillions have none)
+        var description: String {
+            String(format: "peak %.0f width %.0f low×%.0f views %.2f fun %.2f surprise %.2f twist×%.2f tc×%.2f noWiki×%.2f",
+                   peak, width, lowStretch, viewWeight, fun, surprise, twistBoost, tooClever, noWiki)
         }
     }
+    static let weights = Weights()
 
-    static func krillion(_ items: [Candidate]) -> [Candidate] {
-        let views = items.compactMap { $0.pageviews }.sorted()
-        func viewFamiliarity(_ v: Int) -> Double {       // percentile within this answer set, most viewed = 100
-            guard views.count > 1 else { return 50 }
-            return 100 * Double(views.filter { $0 < v }.count) / Double(views.count - 1)
-        }
-        let valid = items.filter { $0.confidence >= 5 }
-        return (valid.isEmpty ? items : valid).enumerated().map { i, c in
+    /// 0 = no player would type it here, 100 = everyone does. Blends Claude's guess with Wikipedia
+    /// views on an absolute scale (100 views/30d → 0, 1M views/30d → 100). Views say how well known
+    /// the thing is, not how often it's given for this prompt, so they get a smaller share.
+    static func familiarity(_ c: Candidate, _ w: Weights) -> Double {
+        let fam = Double(c.familiarity)
+        guard let v = c.pageviews, w.viewWeight > 0 else { return fam }
+        let viewFam = max(0, min(100, (log10(Double(v) + 1) - 2) * 25))
+        return (1 - w.viewWeight) * fam + w.viewWeight * viewFam
+    }
+
+    /// Past Krillions sit at a sweet spot, not at the very rarest end: rare for the prompt, but some
+    /// are famous things that surprisingly fit (Queen Victoria, Bazooka). In a small closed set the
+    /// rarest member wins, so there the score only falls as answers get more common.
+    static func krillion(_ items: [Candidate], setSize: Int?, weights w: Weights = weights) -> [Candidate] {
+        let closed = (setSize ?? 1000) <= 60
+        let valid = items.filter { $0.confidence >= 6 }
+        return (valid.isEmpty ? items : valid).map { c in
             var c = c
-            let fam = c.pageviews.map { 0.6 * Double(c.familiarity) + 0.4 * viewFamiliarity($0) } ?? Double(c.familiarity)
-            let llmOrder = 1.0 - 0.15 * Double(i) / Double(max(items.count - 1, 1))   // small nudge for Claude's own order
-            c.score = 100 * band(fam)
-                * (0.55 + 0.045 * Double(c.fun))
-                * (c.tooClever ? 0.5 : 1)
-                * (c.confidence >= 7 ? 1 : 0.7)
-                * llmOrder
+            let f = familiarity(c, w)
+            let d = f - (closed ? 0 : w.peak)
+            let shape = exp(-pow(d >= 0 ? d / w.width : d / (w.width * w.lowStretch), 2))
+            c.score = 100 * shape
+                * (0.6 + w.fun * Double(c.fun))
+                * (0.6 + w.surprise * Double(c.surprise ?? 5))
+                * (c.confidence >= 8 ? 1 : 0.75)
+                * (c.tooClever ? w.tooClever : 1)
+                * (c.wiki == nil ? w.noWiki : 1)
+                * (c.tier == ClaudeCode.Band.twist.rawValue ? w.twistBoost : 1)
+                * (c.tier == ClaudeCode.Band.obvious.rawValue ? 0.85 : 1)
             return c
         }
         .sorted { $0.score > $1.score }
@@ -617,10 +900,12 @@ enum HotKeys {
     static var handler: ((UInt32) -> Void)?
     private static var refs: [EventHotKeyRef?] = []
     private static var pickRefs: [EventHotKeyRef] = []
+    private static var pageRefs: [EventHotKeyRef] = []
     private static let sig = OSType(0x4B524C4E) // 'KRLN'
 
     static let scanDaily: UInt32 = 1, setDailyBox: UInt32 = 2, toggleParty: UInt32 = 3, setPartyBox: UInt32 = 4
     static let escapeID: UInt32 = 100
+    static let nextPageID: UInt32 = 101, prevPageID: UInt32 = 102, moreID: UInt32 = 103
     /// IDs 11...20 mean "pick answer 1...10".
     static func pickNumber(_ id: UInt32) -> Int? { (11...20).contains(id) ? Int(id) - 10 : nil }
 
@@ -676,6 +961,24 @@ enum HotKeys {
         pickRefs.forEach { UnregisterEventHotKey($0) }
         pickRefs.removeAll()
         if let m = escMonitor { NSEvent.removeMonitor(m); escMonitor = nil }
+        disablePaging()
+    }
+
+    /// Daily mode only: Tab / ⇧Tab flip through pages of 10 answers, ⌘R asks for more answers.
+    static func enablePaging() {
+        guard pageRefs.isEmpty else { return }
+        for (key, mods, id) in [(kVK_Tab, 0, nextPageID), (kVK_Tab, shiftKey, prevPageID), (kVK_ANSI_R, cmdKey, moreID)] {
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(UInt32(key), UInt32(mods), EventHotKeyID(signature: sig, id: id),
+                                             GetApplicationEventTarget(), 0, &ref)
+            if status == noErr, let ref { pageRefs.append(ref) }
+            else { DebugLog.write("hotkey key=\(key) id=\(id) not registered: status \(status)") }
+        }
+    }
+
+    static func disablePaging() {
+        pageRefs.forEach { UnregisterEventHotKey($0) }
+        pageRefs.removeAll()
     }
 }
 
@@ -731,6 +1034,8 @@ final class Hunter: ObservableObject {
     @Published var timing = ""
     @Published var busy = false
     @Published var error: String?
+    @Published var page = 0                // daily: which 10 answers the number keys point at
+    @Published var round = 0               // daily: how many times "More" has added answers
 
     @Published var dailyModel = UserDefaults.standard.string(forKey: "dailyModel") ?? "sonnet" {
         didSet { UserDefaults.standard.set(dailyModel, forKey: "dailyModel") }
@@ -742,7 +1047,13 @@ final class Hunter: ObservableObject {
         didSet { UserDefaults.standard.set(pressReturn, forKey: "pressReturn") }
     }
 
-    private var run: HedgedRun?
+    private var run: RunGroup?
+    private var setSize: Int?                        // daily: Claude's estimate of how many valid answers exist
+    private var views: [String: Int] = [:]           // daily: Wikipedia views fetched while answers stream in
+    private var viewsPending: [String] = []
+    private var viewTasks: [Task<Void, Never>] = []
+    private var incoming: [Candidate] = []           // daily "More": new answers, merged when all have arrived
+    private var lastCacheText = ""                   // daily: cache key of the list on screen
     private var generation = 0
     private var watcher: Task<Void, Never>?
     private var partyPromptTokens: Set<String> = []
@@ -751,13 +1062,23 @@ final class Hunter: ObservableObject {
     private var t0 = Date(), tRead = 0.0, tFirst: Double?
     let selector = RegionSelector()
 
-    /// What the number keys point at. Party mode hides answers already said, so 1 is always fresh.
+    /// Every answer in order. Party mode hides answers already said, so 1 is always fresh.
     var choices: [Candidate] { mode == .party ? results.filter { !used.contains($0.id) } : results }
     var canPick: Bool { mode == .party || ranked }
+    var pageCount: Int { max(1, (results.count + 9) / 10) }
+    /// What the number keys 1–9, 0 point at: in daily mode the current page of 10.
+    var keyed: [Candidate] {
+        mode == .party ? Array(choices.prefix(10)) : Array(results.dropFirst(page * 10).prefix(10))
+    }
+
+    func turnPage(_ delta: Int) {
+        guard mode == .daily, ranked else { return }
+        page = ((page + delta) % pageCount + pageCount) % pageCount
+    }
 
     func pick(_ n: Int) {
         guard canPick else { return }
-        let list = choices
+        let list = keyed
         guard n >= 1, n <= list.count else { return }
         let c = list[n - 1]
         guard Typer.ensureTrusted() else {
@@ -797,7 +1118,7 @@ final class Hunter: ObservableObject {
                 guard !text.isEmpty else { throw HuntError.noText }
                 tRead = Date().timeIntervalSince(t0)
                 detectedPrompt = Text2.oneLine(text)
-                startDaily(ClaudeCode.dailyRequest(screenText: text, typed: nil, count: 50), cacheText: text, gen: gen)
+                startDaily(ClaudeCode.dailyShards(screenText: text, typed: nil, model: dailyModel), cacheText: text, gen: gen)
             } catch {
                 guard gen == generation else { return }
                 fail(error)
@@ -812,27 +1133,55 @@ final class Hunter: ObservableObject {
         mode = .daily
         let gen = reset(status: "Asking Claude…")
         detectedPrompt = q
-        startDaily(ClaudeCode.dailyRequest(screenText: nil, typed: q, count: 50), cacheText: q, gen: gen)
+        startDaily(ClaudeCode.dailyShards(screenText: nil, typed: q, model: dailyModel), cacheText: q, gen: gen)
     }
 
-    private func startDaily(_ input: String, cacheText: String, gen: Int) {
-        if let hit = AnswerCache.lookup(cacheText, .daily) {
+    /// Asks for answers that aren't in the list yet, then re-ranks everything. Skips the cache.
+    func moreDaily() {
+        guard mode == .daily, ranked, !busy, !results.isEmpty else { return }
+        let prompt = detectedPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        run?.cancel()
+        generation += 1
+        round += 1
+        busy = true; error = nil; tFirst = nil; t0 = Date(); tRead = 0
+        let shards = ClaudeCode.dailyShards(screenText: nil, typed: prompt, model: dailyModel,
+                                            exclude: results.map(\.answer))
+        startDaily(shards, cacheText: lastCacheText, gen: generation, keep: results)
+    }
+
+    /// `keep`: the list already on screen ("More"). New answers are held back and merged at the end,
+    /// so the numbers don't move while you're picking.
+    private func startDaily(_ shards: [ClaudeCode.Shard], cacheText: String, gen: Int, keep: [Candidate]? = nil) {
+        lastCacheText = cacheText
+        let extending = keep != nil
+        if !extending, let hit = AnswerCache.lookup(cacheText, .daily) {
             detectedPrompt = hit.prompt; results = hit.items; ranked = true; busy = false; status = ""
-            timing = "from cache · read \(fmt(tRead))"
+            page = 0; round = hit.items.compactMap(\.round).max() ?? 0
+            timing = "from cache · read \(fmt(tRead)) · ⌘R for more"
             return
         }
-        status = "Finding the Krillion…"
-        var seen = Set<String>()
-        run = ClaudeCode.hedgedStream(input, model: dailyModel,
-            onPrompt: { [weak self] p, _ in
-                guard let self, gen == self.generation else { return }
-                if let p { self.detectedPrompt = p } else { self.fail(HuntError.noText) }
+        status = extending ? "Finding more…" : "Finding the Krillion…"
+        if !extending { setSize = nil; views = [:]; round = 0; page = 0 }
+        viewsPending = []; viewTasks = []; incoming = []
+        var seen = Set((keep ?? []).map { Text2.tokens($0.answer).joined() })
+        let thisRound = round
+        run = ClaudeCode.fanOut(shards,
+            onPrompt: { [weak self] p, extra in
+                guard let self, gen == self.generation, !extending else { return }
+                if let p { self.detectedPrompt = p } else { self.fail(HuntError.noText); self.run?.cancel() }
+                self.setSize = extra.flatMap { Int($0.filter(\.isNumber)) }
             },
             onItem: { [weak self] o in
                 guard let self, gen == self.generation else { return }
-                let c = Candidate(o)
+                var c = Candidate(o)
+                c.round = thisRound
                 guard seen.insert(Text2.tokens(c.answer).joined()).inserted else { return }
-                self.results.append(c)
+                if extending { self.incoming.append(c) } else { self.results.append(c) }
+                if let w = c.wiki {                       // look up views in batches while the rest streams in
+                    self.viewsPending.append(w)
+                    if self.viewsPending.count >= 10 { self.flushViews(gen: gen) }
+                }
             },
             onFirstText: { [weak self] in
                 guard let self, gen == self.generation else { return }
@@ -841,20 +1190,46 @@ final class Hunter: ObservableObject {
             onDone: { [weak self] err in
                 guard let self, gen == self.generation else { return }
                 if let err { self.error = err.localizedDescription }
-                if self.results.isEmpty { self.busy = false; self.status = ""; return }
+                let fresh = extending ? self.incoming : self.results
+                if fresh.isEmpty {
+                    self.busy = false; self.status = ""
+                    if extending, self.error == nil { self.error = "No new answers found." }
+                    return
+                }
                 self.status = "Ranking…"
-                Task { await self.rankDaily(gen: gen, cacheText: cacheText) }
+                self.flushViews(gen: gen)
+                let tasks = self.viewTasks
+                Task { @MainActor [weak self] in
+                    for t in tasks { await t.value }
+                    guard let self else { return }
+                    self.finishDaily(gen: gen, cacheText: cacheText, cands: (keep ?? []) + (extending ? self.incoming : self.results),
+                                     added: extending ? fresh.count : nil)
+                }
             })
     }
 
-    private func rankDaily(gen: Int, cacheText: String) async {
-        let pv = await Wikipedia.pageviews(for: results.compactMap { $0.wiki })
+    private func flushViews(gen: Int) {
+        let titles = viewsPending; viewsPending = []
+        guard !titles.isEmpty else { return }
+        viewTasks.append(Task { @MainActor [weak self] in
+            let got = await Wikipedia.pageviews(for: titles)
+            guard let self, gen == self.generation else { return }
+            self.views.merge(got) { a, _ in a }
+        })
+    }
+
+    private func finishDaily(gen: Int, cacheText: String, cands: [Candidate], added: Int?) {
         guard gen == generation else { return }
-        var cands = results
-        for i in cands.indices { if let w = cands[i].wiki { cands[i].pageviews = pv[w] } }
-        withAnimation(.easeInOut(duration: 0.2)) { results = Ranker.krillion(cands) }
-        ranked = true; busy = false; status = ""
-        timing = "read \(fmt(tRead)) · first \(fmt(tFirst)) · ready \(fmt(Date().timeIntervalSince(t0)))"
+        var cands = cands
+        for i in cands.indices { if let w = cands[i].wiki, let v = views[w] { cands[i].pageviews = v } }
+        withAnimation(.easeInOut(duration: 0.2)) { results = Ranker.krillion(cands, setSize: setSize) }
+        ranked = true; busy = false; status = ""; page = 0
+        let ready = "ready \(fmt(Date().timeIntervalSince(t0)))"
+        if let added {
+            timing = "+\(added) new · \(ready)"
+        } else {
+            timing = "read \(fmt(tRead)) · first \(fmt(tFirst)) · \(ready)"
+        }
         AnswerCache.store(cacheText, .daily, prompt: detectedPrompt, items: results)
     }
 
@@ -941,8 +1316,8 @@ final class Hunter: ObservableObject {
             self.results = []; self.used = []; self.error = nil; self.goal = ""
             self.confirmedTokens = tokens
         }
-        run = ClaudeCode.hedgedStream(ClaudeCode.partyRequest(screenText: text, count: 120), model: partyModel,
-                                     backupModel: partyModel == "haiku" ? "sonnet" : "haiku",
+        var perTier: [Int: Int] = [:]
+        run = ClaudeCode.fanOut(ClaudeCode.partyShards(screenText: text, model: partyModel),
             onPrompt: { [weak self] p, g in
                 guard let self, gen == self.generation else { return }
                 DebugLog.write("party: Claude read it as prompt=\(p ?? "nil (not a prompt)") goal=\(g ?? "-")")
@@ -956,8 +1331,14 @@ final class Hunter: ObservableObject {
                 swapIn()
                 var c = Candidate(o)
                 guard c.confidence >= 6, seen.insert(Text2.tokens(c.answer).joined()).inserted else { return }
-                c.score = Double(c.confidence)
+                // Order: common shard first (rare shard first when the rule asks for rare answers),
+                // each shard's own order within it. The first shard is small, so it lands first anyway.
+                let tier = c.tier ?? 0
+                let idx = perTier[tier, default: 0]; perTier[tier] = idx + 1
+                let rank = self.goal == "rare" ? 2 - tier : tier
+                c.score = Double(1000 * (3 - rank) - idx)
                 self.results.append(c)
+                self.results.sort { $0.score > $1.score }
                 if self.results.count == 1 {
                     let backup = (self.run?.hedged ?? false) ? " (backup request)" : ""
                     self.timing = "first answer \(self.fmt(Date().timeIntervalSince(self.t0)))\(backup)"
@@ -1005,6 +1386,7 @@ final class Hunter: ObservableObject {
         run?.cancel()
         generation += 1
         busy = true; error = nil; results = []; detectedPrompt = ""; goal = ""; used = []; ranked = false
+        page = 0; round = 0
         timing = ""; tFirst = nil; t0 = Date(); tRead = 0
         self.status = status
         return generation
@@ -1046,6 +1428,7 @@ final class Overlay: NSObject, NSWindowDelegate {
         }
         p.orderFrontRegardless()
         HotKeys.enablePicks()
+        if Hunter.shared.mode == .daily { HotKeys.enablePaging() } else { HotKeys.disablePaging() }
     }
 
     func hide() {
@@ -1137,7 +1520,7 @@ struct OverlayView: View {
             if let e = hunter.error {
                 Text(e).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
-            let list = Array(hunter.choices.prefix(party ? 10 : 20))
+            let list = hunter.canPick ? hunter.keyed : Array(hunter.results.prefix(20))
             if !list.isEmpty {
                 FlowLayout(spacing: 6) {
                     ForEach(Array(list.enumerated()), id: \.element.id) { i, c in chip(i + 1, c) }
@@ -1146,7 +1529,11 @@ struct OverlayView: View {
                     if party {
                         Text("\(hunter.used.count) said · 1 = safest unused · Esc stops party")
                     } else if hunter.ranked {
-                        Text("1 = most likely Krillion · press 1–9 to type\(hunter.pressReturn ? " & submit" : "") · Esc hide")
+                        Text(hunter.page == 0 ? "1 = most likely · 1–0 types\(hunter.pressReturn ? " & submits" : "")"
+                                              : "answers \(hunter.page * 10 + 1)–\(hunter.page * 10 + list.count)")
+                        Text("· Tab page \(hunter.page + 1)/\(hunter.pageCount) · ⌘R more · Esc hide")
+                        Button("More") { hunter.moreDaily() }
+                            .buttonStyle(.link).font(.caption2).disabled(hunter.busy)
                     } else {
                         Text("Ranking… numbers appear when the order is final")
                     }
@@ -1167,7 +1554,7 @@ struct OverlayView: View {
     private func chip(_ n: Int, _ c: Candidate) -> some View {
         let isUsed = hunter.used.contains(c.id)
         let numbered = hunter.canPick && n <= 10
-        let hot = numbered && n <= 3
+        let hot = numbered && n <= 3 && (party || hunter.page == 0)
         return Button { hunter.pick(n) } label: {
             HStack(spacing: 5) {
                 if numbered {
@@ -1179,6 +1566,9 @@ struct OverlayView: View {
                 Text(c.answer)
                     .font(hot ? .body.weight(.semibold) : .body)
                     .strikethrough(isUsed)
+                if !party, hunter.round > 0, c.round == hunter.round {
+                    Circle().fill(Color.pink).frame(width: 5, height: 5).help("new from More")
+                }
             }
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(hot ? (party ? Color.orange : Color.pink).opacity(0.28) : Color.primary.opacity(0.08), in: Capsule())
@@ -1193,6 +1583,8 @@ struct OverlayView: View {
     private func helpText(_ c: Candidate) -> String {
         if party { return "confidence \(c.confidence)/10 · familiarity \(c.familiarity)" }
         var s = "familiarity \(c.familiarity) · fun \(c.fun)/10"
+        if let x = c.surprise { s += " · surprise \(x)/10" }
+        if c.tier == ClaudeCode.Band.twist.rawValue { s += " · twist" }
         if c.tooClever { s += " · too clever" }
         if let v = c.pageviews { s += " · \(v.formatted()) Wikipedia views/30d" }
         return s
@@ -1212,6 +1604,7 @@ struct MenuView: View {
                 Spacer()
                 Menu {
                     Picker("Krillion model", selection: $hunter.dailyModel) {
+                        Text("Best (Opus)").tag("opus")
                         Text("Smarter (Sonnet)").tag("sonnet")
                         Text("Fastest (Haiku)").tag("haiku")
                     }
@@ -1221,6 +1614,7 @@ struct MenuView: View {
                     }
                     Toggle("Press Return after typing", isOn: $hunter.pressReturn)
                     Divider()
+                    Button("Record a Krillion…") { RecordKrillion.ask(hunter) }
                     Button("Clear saved answers") { AnswerCache.clear() }
                     Button("Quit Krillion Hunter") { NSApp.terminate(nil) }
                 } label: { Image(systemName: "gearshape") }
@@ -1277,10 +1671,65 @@ struct MenuView: View {
                 }
                 .frame(maxHeight: 300)
             }
+            if hunter.mode == .daily, hunter.ranked, !hunter.results.isEmpty {
+                HStack {
+                    Button("More answers  ⌘R") { hunter.moreDaily() }.disabled(hunter.busy)
+                    Spacer()
+                    Button("Record the Krillion…") { RecordKrillion.ask(hunter) }
+                }
+            }
             if !hunter.timing.isEmpty { Text(hunter.timing).font(.caption2).foregroundStyle(.secondary) }
         }
         .padding(12)
         .frame(width: 380)
+    }
+}
+
+// MARK: - Recording real Krillions
+
+@MainActor
+enum RecordKrillion {
+    /// Asks for a prompt's real Krillion and saves it to history.txt, so later hunts (and the
+    /// backtest) learn from it. Says where it was in the current list, if this is the same prompt.
+    static func ask(_ hunter: Hunter) {
+        let alert = NSAlert()
+        alert.messageText = "Record a Krillion"
+        alert.informativeText = "Saved to your Krillion history, so future hunts learn from it."
+        func field(_ value: String, _ placeholder: String) -> NSTextField {
+            let f = NSTextField(string: value)
+            f.placeholderString = placeholder
+            f.frame = NSRect(x: 0, y: 0, width: 340, height: 24)
+            return f
+        }
+        let prompt = field(hunter.mode == .daily ? hunter.detectedPrompt : "", "Prompt, e.g. Name a shoe brand")
+        let krillion = field("", "The Krillion, e.g. Karhu")
+        let common = field("", "Most common answers (optional), e.g. Nike, Adidas")
+        let stack = NSStackView(views: [prompt, krillion, common])
+        stack.orientation = .vertical; stack.spacing = 8
+        stack.frame = NSRect(x: 0, y: 0, width: 340, height: 88)
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.window.initialFirstResponder = krillion
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let p = prompt.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let k = krillion.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty, !k.isEmpty else { return }
+        KrillionHistory.record(prompt: p, krillion: k, common: common.stringValue)
+
+        var note = "Saved."
+        if hunter.mode == .daily, Text2.jaccard(Text2.contentKey(p), Text2.contentKey(hunter.detectedPrompt)) >= 0.8 {
+            if let i = hunter.results.firstIndex(where: { KrillionMatch.hit($0, k) }) {
+                note = "Saved. It was #\(i + 1) in the list."
+            } else {
+                note = "Saved. It wasn't in the list (\(hunter.results.count) answers)."
+            }
+        }
+        DebugLog.write("recorded Krillion: \(p) => \(k) · \(note)")
+        let done = NSAlert()
+        done.messageText = note
+        done.runModal()
     }
 }
 
@@ -1294,6 +1743,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let n = HotKeys.pickNumber(id) { h.pick(n); return }
                 switch id {
                 case HotKeys.escapeID: h.escape()
+                case HotKeys.nextPageID: h.turnPage(1)
+                case HotKeys.prevPageID: h.turnPage(-1)
+                case HotKeys.moreID: h.moreDaily()
                 case HotKeys.scanDaily: h.scanDaily()
                 case HotKeys.setDailyBox: h.chooseArea(.daily) { h.scanDaily() }
                 case HotKeys.toggleParty: h.toggleParty()
